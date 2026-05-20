@@ -1,0 +1,816 @@
+[] spawn {   
+ 
+    diag_log "========================================="; 
+    diag_log "PROG: ЗАПУСК СКРИПТА ЗАХВАТА ТЕРРИТОРИЙ"; 
+    diag_log "========================================="; 
+     
+    // =========================================================   
+    // 1. ИНИЦИАЛИЗАЦИЯ МИССИИ 
+    // =========================================================   
+    if (isNil "PROG_Initialized") then {   
+        PROG_Initialized = true;   
+        publicVariable "PROG_Initialized";   
+ 
+        // Тир-система вооружения 
+        Progr_tiers = [   
+            ["hgun_P07_snds_F","hgun_Rook40_F","hgun_ACPC2_snds_F"], 
+            ["SMG_02_F","SMG_01_F","hgun_PDW2000_F"], 
+            ["arifle_MX_F","arifle_Mk20_F","arifle_TRG21_F"], 
+            ["arifle_MXC_F","arifle_SPAR_01_F","LMG_Mk200_F"], 
+            ["srifle_DMR_01_F","arifle_Mk20C_F","srifle_GM6_F"] 
+        ];   
+ 
+        PROG_CurrentTier = 0;   
+        PROG_CityIndex = 0;   
+        PROG_CityCount = 6;   
+        PROG_Cities = [];   
+        PROG_Captured = [];   
+        PROG_MortarTimer = time + 60;  // Миномёт каждые 60-120 сек 
+        PROG_MortarActive = true;   
+        PROG_TotalKills = 0; 
+        PROG_TotalScore = 0; 
+        PROG_SpawnedForCity = -1; 
+ 
+        // Поиск городов 
+        private _startPos = getPos player;   
+        private _allCities = nearestLocations [_startPos, ["NameCity","NameVillage","NameLocal"], 15000];   
+         
+        if (count _allCities >= PROG_CityCount) then {   
+            PROG_Cities = _allCities select [0, PROG_CityCount]; 
+            diag_log format ["[PROG] Найдено %1 реальных локаций", count PROG_Cities]; 
+        } else {    
+            diag_log format ["[PROG] Найдено только %1 локаций, создаем искусственные", count _allCities]; 
+            for "_i" from 0 to (PROG_CityCount - 1) do {   
+                private _angle = _i * 60; 
+                private _distance = 2000 + (_i * 1000); 
+                PROG_Cities pushBack (_startPos getPos [_distance, _angle]);   
+            };   
+        };   
+ 
+        // Создание маркеров 
+        for "_i" from 0 to (PROG_CityCount - 1) do {   
+            PROG_Captured pushBack false;   
+            private _pos = position (PROG_Cities select _i);   
+            private _mkr = createMarker [format ["prog_city_%1",_i], _pos];   
+            _mkr setMarkerType "hd_destroy";   
+            _mkr setMarkerColor "ColorRed";   
+            _mkr setMarkerText format ["🏙️ ГОРОД %1", _i+1];   
+            _mkr setMarkerSize [1.2, 1.2]; 
+        };   
+ 
+        publicVariable "Progr_tiers";   
+        publicVariable "PROG_CurrentTier";   
+        publicVariable "PROG_CityIndex";   
+        publicVariable "PROG_CityCount";   
+        publicVariable "PROG_Cities";   
+        publicVariable "PROG_Captured";   
+        publicVariable "PROG_MortarTimer";   
+        publicVariable "PROG_MortarActive";   
+        publicVariable "PROG_TotalKills"; 
+        publicVariable "PROG_TotalScore"; 
+    };   
+ 
+    // =========================================================   
+    // ФУНКЦИЯ БЕСКОНЕЧНОГО БОЕЗАПАСА 
+    // =========================================================   
+    PROG_fnc_InfiniteAmmo = { 
+        params ["_unit"]; 
+        if (isNil "_unit" || isNull _unit) exitWith {}; 
+        [_unit] spawn { 
+            params ["_u"]; 
+            while {alive _u} do { 
+                sleep 8; 
+                if (!isNull _u && alive _u) then { 
+                    _u setVehicleAmmo 1; 
+                    private _primary = primaryWeapon _u; 
+                    if (_primary != "") then { 
+                        private _mags = getArray (configFile >> "CfgWeapons" >> _primary >> "magazines"); 
+                        if (count _mags > 0) then { 
+                            private _magClass = _mags select 0; 
+                            private _currentMags = { _x == _magClass } count (magazines _u); 
+                            if (_currentMags < 4) then { 
+                                for "_i" from 1 to (6 - _currentMags) do { _u addMagazine _magClass; }; 
+                            }; 
+                        }; 
+                    }; 
+                }; 
+            }; 
+        }; 
+    }; 
+     
+    // =========================================================   
+    // ФУНКЦИЯ ВЫДАЧИ ОРУЖИЯ ПО ТИРУ (ДЛЯ ОДНОГО ЮНИТА) 
+    // =========================================================   
+    PROG_fnc_GearForTier = { 
+        params ["_unit", "_tier"]; 
+         
+        if (_tier >= count Progr_tiers) then { _tier = count Progr_tiers - 1; }; 
+         
+        private _pool = Progr_tiers select _tier; 
+        private _wpnClass = selectRandom _pool; 
+        private _magClass = getArray (configFile >> "CfgWeapons" >> _wpnClass >> "magazines") select 0; 
+         
+        removeAllWeapons _unit; 
+        removeAllItems _unit; 
+        removeAllAssignedItems _unit; 
+        removeVest _unit; 
+        removeHeadgear _unit; 
+         
+        _unit addWeapon _wpnClass; 
+        for "_m" from 1 to 8 do { _unit addMagazine _magClass; }; 
+        _unit addItem "FirstAidKit"; 
+        _unit addItem "FirstAidKit"; 
+        for "_m" from 1 to 3 do { _unit addMagazine "HandGrenade"; }; 
+        for "_m" from 1 to 2 do { _unit addMagazine "SmokeShell"; }; 
+         
+        _unit addHeadgear "H_HelmetSpecO_blk"; 
+        _unit addVest "V_HarnessO_brn"; 
+         
+        _unit linkItem "ItemMap"; 
+        _unit linkItem "ItemCompass"; 
+        _unit linkItem "ItemWatch"; 
+        _unit linkItem "ItemRadio"; 
+         
+        [_unit] call PROG_fnc_InfiniteAmmo; 
+    }; 
+     
+    // =========================================================   
+    // ФУНКЦИЯ ВЫДАЧИ ДЕФОЛТНОГО СНАРЯЖЕНИЯ (ДЛЯ НАЧАЛА) 
+    // =========================================================   
+    PROG_fnc_DefaultGear = { 
+        params ["_unit"]; 
+        [_unit, 0] call PROG_fnc_GearForTier; 
+    }; 
+     
+    // =========================================================   
+    // ФУНКЦИЯ ДОБАВЛЕНИЯ ДЕЙСТВИЙ 
+    // =========================================================   
+    PROG_fnc_AddActions = { 
+        params ["_unit"]; 
+         
+        if (!hasInterface) exitWith {}; 
+        if (isNull _unit) exitWith {}; 
+         
+        private _oldActions = _unit getVariable ["PROG_Actions", []]; 
+        { _unit removeAction _x } forEach _oldActions; 
+         
+        private _actions = []; 
+         
+        private _action1 = _unit addAction ["💰 МАГАЗИН", {   
+            private _uid = getPlayerUID player;   
+            private _score = PROG_PlayerScores getOrDefault [_uid, 0];   
+            hint parseText format ["<t size='1.5'>💰 ВОЕННЫЙ МАГАЗИН</t><br/>Ваши очки: %1<br/>━━━━━━━━━━━━<br/>1. Аптечка (3 шт) - 20<br/>2. Граната (5 шт) - 30<br/>3. РПГ-7 + 3 ракеты - 100<br/>4. Пулемёт - 250<br/>5. Снайперка - 400", _score]; 
+        }]; 
+        _actions pushBack _action1; 
+         
+        private _action2 = _unit addAction ["🩹 Аптечки (20)", { 
+            private _uid = getPlayerUID player; 
+            private _score = PROG_PlayerScores getOrDefault [_uid, 0]; 
+            if (_score >= 20) then { 
+                PROG_PlayerScores set [_uid, _score - 20]; 
+                for "_i" from 1 to 3 do { player addItem "FirstAidKit"; }; 
+                hint "✅ +3 аптечки"; 
+                publicVariable "PROG_PlayerScores"; 
+            } else { hint format ["❌ Нужно 20, у вас %1", _score]; }; 
+        }]; 
+        _actions pushBack _action2; 
+         
+        private _action3 = _unit addAction ["💣 Гранаты (30)", { 
+            private _uid = getPlayerUID player; 
+            private _score = PROG_PlayerScores getOrDefault [_uid, 0]; 
+            if (_score >= 30) then { 
+                PROG_PlayerScores set [_uid, _score - 30]; 
+                for "_i" from 1 to 5 do { player addMagazine "HandGrenade"; }; 
+                hint "✅ +5 гранат"; 
+                publicVariable "PROG_PlayerScores"; 
+            } else { hint format ["❌ Нужно 30, у вас %1", _score]; }; 
+        }]; 
+        _actions pushBack _action3; 
+         
+        private _action4 = _unit addAction ["🚀 РПГ-7 + ракеты (100)", { 
+            private _uid = getPlayerUID player; 
+            private _score = PROG_PlayerScores getOrDefault [_uid, 0]; 
+            if (_score >= 100) then { 
+                PROG_PlayerScores set [_uid, _score - 100]; 
+                player addWeapon "launch_RPG7_F"; 
+                for "_i" from 1 to 3 do { player addMagazine "RPG7_F"; }; 
+                hint "✅ РПГ-7 + 3 ракеты"; 
+                publicVariable "PROG_PlayerScores"; 
+            } else { hint format ["❌ Нужно 100, у вас %1", _score]; }; 
+        }]; 
+        _actions pushBack _action4; 
+         
+        private _action5 = _unit addAction ["🔫 Пулемёт (250)", { 
+            private _uid = getPlayerUID player; 
+            private _score = PROG_PlayerScores getOrDefault [_uid, 0]; 
+            if (_score >= 250) then { 
+                PROG_PlayerScores set [_uid, _score - 250]; 
+                player addWeapon "LMG_Mk200_F"; 
+                player addMagazine "200Rnd_65x39_cased_Box"; 
+                hint "✅ Пулемёт Mk200 + 200 патронов"; 
+                publicVariable "PROG_PlayerScores"; 
+            } else { hint format ["❌ Нужно 250, у вас %1", _score]; }; 
+        }]; 
+        _actions pushBack _action5; 
+         
+        private _action6 = _unit addAction ["🎯 Снайперка (400)", { 
+            private _uid = getPlayerUID player; 
+            private _score = PROG_PlayerScores getOrDefault [_uid, 0]; 
+            if (_score >= 400) then { 
+                PROG_PlayerScores set [_uid, _score - 400]; 
+                player addWeapon "srifle_GM6_F"; 
+                player addMagazine "5Rnd_127x108_Mag"; 
+                hint "✅ Снайперская винтовка GM6 Lynx"; 
+                publicVariable "PROG_PlayerScores"; 
+            } else { hint format ["❌ Нужно 400, у вас %1", _score]; }; 
+        }]; 
+        _actions pushBack _action6; 
+         
+        private _action7 = _unit addAction ["🔍 ПОКАЗАТЬ ВРАГОВ НА КАРТЕ (10 сек)", { 
+            [] call PROG_fnc_ShowEnemiesOnMap; 
+        }]; 
+        _actions pushBack _action7; 
+         
+        private _action8 = _unit addAction ["📊 СТАТУС МИССИИ", { 
+            private _uid = getPlayerUID player; 
+            private _myScore = PROG_PlayerScores getOrDefault [_uid, 0]; 
+            private _tierNames = ["Пистолеты", "ПП", "Винтовки", "Тяжёлое", "Элитное"]; 
+            hint parseText format [" 
+                <t size='1.3'>📊 СТАТУС</t><br/> 
+                Город: %1/%2<br/> 
+                Тир: %3 - %4<br/> 
+                Бойцов: %5<br/> 
+                Убийств: %6<br/> 
+                Очки: %7 
+            ", PROG_CityIndex+1, PROG_CityCount, PROG_CurrentTier+1, _tierNames select PROG_CurrentTier, count (units group player), PROG_TotalKills, _myScore]; 
+        }]; 
+        _actions pushBack _action8; 
+         
+        private _action9 = _unit addAction ["🏆 ТАБЛИЦА ЛИДЕРОВ", { 
+            private _txt = "<t size='1.3'>🏆 ЛИДЕРЫ</t><br/>━━━━━━━<br/>"; 
+            private _scores = []; 
+            { _scores pushBack [_x, PROG_PlayerScores get _x]; } forEach (keys PROG_PlayerScores); 
+            _scores sort false; 
+            for "_i" from 0 to ((count _scores) min 5)-1 do { 
+                private _unit = [(_scores select _i) select 0] call BIS_fnc_getUnitByUID; 
+                private _name = if (!isNull _unit) then { name _unit } else { "Unknown" }; 
+                _txt = _txt + format ["%1. %2 - %3<br/>", _i+1, _name, (_scores select _i) select 1]; 
+            }; 
+            hint parseText _txt; 
+        }]; 
+        _actions pushBack _action9; 
+         
+        _unit setVariable ["PROG_Actions", _actions]; 
+    }; 
+     
+    // =========================================================   
+    // 2. СОЗДАНИЕ НАПАРНИКОВ (С ТЕМ ЖЕ ОРУЖИЕМ) 
+    // =========================================================   
+    if (isServer) then {   
+        [] spawn { 
+            sleep 5; 
+            waitUntil {!isNull player && alive player && time > 0}; 
+             
+            private _playerGroup = group player; 
+            private _playerPos = getPos player; 
+             
+            for "_i" from 1 to 3 do {   
+                private _offset = [random 5 - 2.5, random 5 - 2.5, 0]; 
+                private _spawnPos = _playerPos vectorAdd _offset; 
+                 
+                private _unit = _playerGroup createUnit ["O_Soldier_F", _spawnPos, [], 3, "CAN_COLLIDE"]; 
+                if (!isNull _unit) then { 
+                    _unit setSkill 0.7; 
+                    _unit setBehaviour "AWARE"; 
+                    _unit setCombatMode "RED"; 
+                    // Выдаём оружие ТЕКУЩЕГО ТИРА 
+                    [_unit, PROG_CurrentTier] call PROG_fnc_GearForTier; 
+                }; 
+                sleep 0.5; 
+            };   
+            hint "✅ Отряд сформирован: 3 бойца присоединились к вам!"; 
+        }; 
+    }; 
+     
+    // =========================================================   
+    // 3. ФУНКЦИЯ ПОДСВЕТКИ ВРАГОВ НА КАРТЕ 
+    // =========================================================   
+    PROG_fnc_ShowEnemiesOnMap = { 
+        private _enemies = allUnits select {alive _x && side _x == west}; 
+        private _markers = []; 
+         
+        { 
+            private _pos = getPos _x; 
+            private _markerName = format ["enemy_marker_%1", _forEachIndex]; 
+            private _mkr = createMarkerLocal [_markerName, _pos]; 
+            _mkr setMarkerTypeLocal "hd_dot"; 
+            _mkr setMarkerColorLocal "ColorRed"; 
+            _mkr setMarkerSizeLocal [0.8, 0.8]; 
+            _mkr setMarkerTextLocal "ВРАГ"; 
+            _markers pushBack _mkr; 
+        } forEach _enemies; 
+         
+        hint format ["🔴 На карте отмечены %1 врагов на 10 секунд", count _enemies]; 
+         
+        sleep 10; 
+        { deleteMarkerLocal _x } forEach _markers; 
+    }; 
+     
+    // =========================================================   
+    // 4. ФУНКЦИЯ РЕСПАВНА ИГРОКА 
+    // =========================================================   
+    PROG_fnc_RespawnPlayer = { 
+        params ["_oldUnit"]; 
+         
+        if (!isServer) exitWith {}; 
+         
+        private _deathPos = getPos _oldUnit; 
+        private _respawnPos = [_deathPos, 80, 120, 5, 0, 0.5, 0] call BIS_fnc_findSafePos; 
+         
+        if (count _respawnPos == 0) then { 
+            _respawnPos = _deathPos getPos [100, random 360]; 
+        }; 
+        _respawnPos set [2, 0]; 
+         
+        diag_log format ["[PROG] Респавн игрока на позиции %1", _respawnPos]; 
+         
+        private _oldGroup = group _oldUnit; 
+        private _squadMembers = []; 
+        { 
+            if (!isPlayer _x && side _x == east && alive _x) then { 
+                _squadMembers pushBack _x; 
+            }; 
+        } forEach (units _oldGroup); 
+         
+        private _newPlayer = _oldGroup createUnit ["O_Soldier_F", _respawnPos, [], 0, "CAN_COLLIDE"]; 
+        _newPlayer setName (name player); 
+         
+        [_newPlayer, PROG_CurrentTier] call PROG_fnc_GearForTier; 
+        [_newPlayer] call PROG_fnc_AddActions; 
+         
+        selectPlayer _newPlayer; 
+         
+        { 
+            if (alive _x) then { 
+                _x setBehaviour "AWARE"; 
+                _x setCombatMode "RED"; 
+                _x setSpeedMode "FULL"; 
+                _x doMove _respawnPos; 
+                if (!alive _x) then { 
+                    _x setDamage 0; 
+                    [_x, PROG_CurrentTier] call PROG_fnc_GearForTier; 
+                }; 
+            }; 
+        } forEach _squadMembers; 
+         
+        if (count _squadMembers == 0) then { 
+            for "_i" from 1 to 3 do {   
+                private _offset = [random 5 - 2.5, random 5 - 2.5, 0]; 
+                private _spawnPos = _respawnPos vectorAdd _offset; 
+                private _unit = (group _newPlayer) createUnit ["O_Soldier_F", _spawnPos, [], 3, "CAN_COLLIDE"]; 
+                if (!isNull _unit) then { 
+                    [_unit, PROG_CurrentTier] call PROG_fnc_GearForTier; 
+                    _unit setBehaviour "AWARE"; 
+                    _unit setCombatMode "RED"; 
+                    _unit setSpeedMode "FULL"; 
+                    _unit doMove _respawnPos; 
+                }; 
+                sleep 0.5; 
+            }; 
+        }; 
+         
+        ["💀 ВЫ ПОГИБЛИ! Респавн через 5 секунд..."] remoteExec ["hint", _newPlayer]; 
+        sleep 5; 
+        [format ["✅ ВЫ ВОСКРЕСЛИ!\nОружие: тир %1\nНапарников: %2",  
+            PROG_CurrentTier+1, count (units group _newPlayer) - 1]] remoteExec ["hint", _newPlayer]; 
+         
+        [_oldUnit] spawn { sleep 30; if (!isNil "_this" && !isNull (_this select 0)) then { deleteVehicle (_this select 0); }; }; 
+         
+        sleep 1; 
+        [PROG_CurrentTier] call PROG_fnc_UpdateGear; 
+    }; 
+     
+    // =========================================================   
+    // 5. ОБРАБОТЧИК СМЕРТИ ИГРОКА 
+    // =========================================================   
+    if (hasInterface) then { 
+        player addEventHandler ["Killed", { 
+            params ["_unit", "_killer"]; 
+            diag_log format ["[PROG] Игрок %1 погиб", name _unit]; 
+            [_unit] remoteExec ["PROG_fnc_RespawnPlayer", 2]; 
+        }]; 
+    }; 
+     
+    // =========================================================   
+    // 6. ФУНКЦИЯ ВЫДАЧИ СНАРЯЖЕНИЯ ВСЕЙ ГРУППЕ 
+    // =========================================================   
+    PROG_fnc_UpdateGear = {   
+        params ["_tier"];   
+         
+        if (_tier >= count Progr_tiers) exitWith {};   
+         
+        private _pool = Progr_tiers select _tier;   
+        private _wpnClass = selectRandom _pool;   
+        private _magClass = getArray (configFile >> "CfgWeapons" >> _wpnClass >> "magazines") select 0;   
+         
+        { 
+            if (alive _x && side _x == east) then {   
+                private _currentWpn = primaryWeapon _x; 
+                if (_currentWpn != _wpnClass) then { 
+                    removeAllWeapons _x;   
+                    _x addWeapon _wpnClass;   
+                    for "_m" from 1 to 8 do { _x addMagazine _magClass; };   
+                    _x addItem "FirstAidKit"; 
+                    _x addItem "FirstAidKit"; 
+                     
+                    if (isPlayer _x) then { 
+                        private _wpnName = getText (configFile >> "CfgWeapons" >> _wpnClass >> "displayName");   
+                        hint format ["🔫 НОВОЕ ОРУЖИЕ ТИР %1: %2", _tier + 1, _wpnName]; 
+                    }; 
+                }; 
+            };   
+        } forEach (units group player);   
+ 
+        PROG_CurrentTier = _tier;   
+        publicVariable "PROG_CurrentTier";   
+         
+        private _tierNames = ["Пистолеты", "ПП", "Винтовки", "Тяжёлое", "Элитное"]; 
+        [format ["⚡ ГРУППА ПОЛУЧИЛА УЛУЧШЕНИЕ!\nТир %1: %2", _tier + 1, _tierNames select _tier]] remoteExec ["hint", 0]; 
+    };   
+ 
+    if (isServer) then {  
+        sleep 3; 
+        [0] call PROG_fnc_UpdateGear;  
+    }; 
+     
+    if (hasInterface) then { 
+        sleep 4; 
+        [player] call PROG_fnc_AddActions; 
+    }; 
+ 
+    // =========================================================   
+    // 7. СИСТЕМА НАГРАД ЗА УБИЙСТВА 
+    // =========================================================   
+    if (isServer) then {   
+         
+        PROG_PlayerScores = createHashMap;   
+        publicVariable "PROG_PlayerScores";   
+ 
+        addMissionEventHandler ["EntityKilled", {   
+            params ["_killed", "_killer"];   
+             
+            if (!isPlayer _killer) exitWith {}; 
+            if (side _killed != west) exitWith {}; 
+             
+            private _uid = getPlayerUID _killer;   
+            private _score = PROG_PlayerScores getOrDefault [_uid, 0];   
+   
+            private _value = switch (true) do {   
+                case (_killed isKindOf "B_HeavyGunner_F"): {60};   
+                case (_killed isKindOf "B_Sniper_F"): {50};   
+                case (_killed isKindOf "B_Soldier_SL_F"): {35};   
+                case (_killed isKindOf "B_Soldier_AR_F"): {30};   
+                case (_killed isKindOf "B_Soldier_LAT_F"): {25}; 
+                case (_killed isKindOf "B_Soldier_F"): {15};   
+                default {10};   
+            };   
+   
+            _score = _score + _value;   
+            PROG_PlayerScores set [_uid, _score];   
+            publicVariable "PROG_PlayerScores";   
+   
+            PROG_TotalKills = PROG_TotalKills + 1; 
+            PROG_TotalScore = PROG_TotalScore + _value; 
+            publicVariable "PROG_TotalKills"; 
+            publicVariable "PROG_TotalScore"; 
+             
+            if (PROG_TotalKills % 5 == 0) then { 
+                [_killer, "🎁 БОНУС ЗА 5 УБИЙСТВ: +1 аптечка +1 граната!"] remoteExec ["hint", _killer]; 
+                _killer addItem "FirstAidKit"; 
+                _killer addMagazine "HandGrenade"; 
+            }; 
+   
+            [_killer, format ["+%1 очков | Всего: %2", _value, _score]] remoteExec ["hintSilent", _killer];   
+        }];   
+    };   
+ 
+    // =========================================================   
+    // 8. ФУНКЦИЯ СПАВНА ВРАГОВ 
+    // =========================================================   
+    PROG_fnc_SpawnEnemiesForCity = {   
+        params ["_cityIndex", "_tier"];   
+         
+        if (!isServer) exitWith {}; 
+        if (_cityIndex >= PROG_CityCount) exitWith {}; 
+        if (PROG_SpawnedForCity == _cityIndex) exitWith {}; 
+         
+        PROG_SpawnedForCity = _cityIndex; 
+         
+        private _cityPos = position (PROG_Cities select _cityIndex);   
+        private _enemyCount = 12 + (_tier * 4) + floor random 8; 
+        private _waves = 2 + floor(_tier / 2); 
+         
+        private _wpnPool = Progr_tiers select _tier;   
+        private _wpnClass = selectRandom _wpnPool;   
+        private _magClass = getArray (configFile >> "CfgWeapons" >> _wpnClass >> "magazines") select 0;   
+         
+        private _enemyGroup = createGroup west; 
+         
+        [format ["🔴 ВНИМАНИЕ! Город %1 атакуют синие войска!", _cityIndex + 1]] remoteExec ["hint", 0]; 
+         
+        for "_w" from 1 to _waves do {   
+            sleep (5 + random 5);   
+            private _waveCount = ceil(_enemyCount / _waves); 
+             
+            for "_i" from 1 to _waveCount do {   
+                if ({side _x == west} count allUnits > 80) exitWith {}; 
+                 
+                private _spawnPos = _cityPos getPos [(20 + random 150), random 360]; 
+                _spawnPos set [2, 0]; 
+                 
+                private _enemy = _enemyGroup createUnit ["B_Soldier_F", _spawnPos, [], 0, "CAN_COLLIDE"]; 
+                if (!isNull _enemy) then { 
+                    _enemy setSkill 0.5; 
+                    removeAllWeapons _enemy; 
+                    _enemy addWeapon _wpnClass; 
+                    for "_m" from 1 to 4 do { _enemy addMagazine _magClass; }; 
+                    _enemy addHeadgear "H_HelmetB_light_black"; 
+                    _enemy setBehaviour "COMBAT"; 
+                    _enemy setCombatMode "RED"; 
+                    [_enemy] call PROG_fnc_InfiniteAmmo; 
+                    [_enemy] spawn { sleep 120; if (!alive (_this select 0)) then { deleteVehicle (_this select 0); }; }; 
+                }; 
+            }; 
+        }; 
+    };   
+ 
+    // =========================================================   
+    // 9. ЦИКЛ ЗАХВАТА ГОРОДОВ 
+    // =========================================================   
+    if (isServer) then {  
+        [] spawn {  
+            sleep 10; 
+            [PROG_CityIndex, PROG_CurrentTier] call PROG_fnc_SpawnEnemiesForCity; 
+             
+            while {PROG_CityIndex < PROG_CityCount} do {   
+                sleep 3;   
+                private _idx = PROG_CityIndex;   
+                if (_idx >= PROG_CityCount) exitWith {}; 
+                 
+                private _pos = position (PROG_Cities select _idx);   
+                private _inCity = allUnits select {alive _x && _x distance _pos < 400};   
+                private _westCount = {side _x == west} count _inCity;   
+                private _eastCount = {side _x == east} count _inCity;   
+                 
+                if (_westCount == 0 && _eastCount > 0 && !(PROG_Captured select _idx)) then {   
+                    [format ["🏆 ГОРОД %1 ЗАХВАЧЕН! +1 ТИР ВООРУЖЕНИЯ!", _idx+1]] remoteExec ["hint", 0]; 
+                    sleep 3; 
+                     
+                    PROG_Captured set [_idx, true];   
+                    private _mkr = format ["prog_city_%1",_idx];   
+                    _mkr setMarkerColor "ColorGreen";   
+                    _mkr setMarkerType "hd_pickup";   
+                    _mkr setMarkerText format ["✅ ГОРОД %1 (ЗАХВАЧЕН)", _idx+1]; 
+                    publicVariable "PROG_Captured";   
+                     
+                    private _nextTier = PROG_CurrentTier + 1;   
+                    if (_nextTier < count Progr_tiers) then { 
+                        [_nextTier] call PROG_fnc_UpdateGear; 
+                    }; 
+                     
+                    PROG_CityIndex = _idx + 1;   
+                    publicVariable "PROG_CityIndex"; 
+                    PROG_SpawnedForCity = -1; 
+                     
+                    if (PROG_CityIndex < PROG_CityCount) then {  
+                        [PROG_CityIndex, PROG_CurrentTier] call PROG_fnc_SpawnEnemiesForCity; 
+                    } else { 
+                        [format ["🎉 ПОБЕДА! Все %1 городов захвачены!", PROG_CityCount]] remoteExec ["hint", 0]; 
+                    }; 
+                }; 
+            };   
+        };  
+    };   
+ 
+      // =========================================================  
+    // 10. МИНОМЁТНЫЕ ОБСТРЕЛЫ (60мм, ВИДИМЫЕ ВЗРЫВЫ)
+    // =========================================================  
+    if (isServer) then { 
+        [] spawn {  
+            diag_log "[PROG] ЗАПУСК СИСТЕМЫ МИНОМЁТНЫХ ОБСТРЕЛОВ";
+            
+            while {true} do {  
+                waitUntil {  
+                    sleep 3;  
+                    PROG_MortarActive &&  
+                    PROG_CityIndex < PROG_CityCount &&  
+                    time > PROG_MortarTimer  
+                };  
+                
+                private _idx = PROG_CityIndex;  
+                if (_idx >= PROG_CityCount) exitWith {};  
+                private _pos = position (PROG_Cities select _idx);  
+                
+                [format ["💥 МИНОМЁТНЫЙ ОБСТРЕЛ! Город %1 через 5 секунд!", _idx+1]] remoteExec ["hint", 0];
+                
+                // Звук миномёта (предупреждение)
+                {
+                    if (alive _x) then {
+                        playSound3D ["A3\Sounds_F\weapons\Mortar\mortar_01_he_1.wss", _x, false, getPosASL _x, 1, 1, 500];
+                    };
+                } forEach (allPlayers select {alive _x});
+                
+                sleep 5;
+                
+                // Количество мин (от 8 до 16)
+                private _shells = 8 + floor random 9;
+                
+                for "_s" from 1 to _shells do {  
+                    // Разброс 95 метров
+                    private _offsetX = -95 + random 190;
+                    private _offsetY = -95 + random 190;  
+                    private _strikePos = _pos getPos [_offsetX, _offsetY];
+                    _strikePos set [2, 0];
+                    
+                    // =========================================================
+                    // ОСНОВНОЙ ВЗРЫВ (60мм ракета - ВИДИМЫЙ)
+                    // =========================================================
+                    private _mainExplosion = "R_60mm_HE" createVehicle _strikePos;
+                    _mainExplosion setPos _strikePos;
+                    
+                    // =========================================================
+                    // МАЛЕНЬКАЯ ВСПЫШКА (уменьшенная)
+                    // =========================================================
+                    private _flash = "#lightpoint" createVehicle _strikePos;
+                    _flash setLightBrightness 1.2;
+                    _flash setLightAmbient [1, 0.4, 0];
+                    _flash setLightColor [1, 0.4, 0];
+                    _flash setLightAttenuation [0, 0, 0, 0, 0, 12];
+                    _flash setPos _strikePos;
+                    
+                    // =========================================================
+                    // НЕБОЛЬШОЙ ОГНЕННЫЙ ШАР (уменьшенный)
+                    // =========================================================
+                    private _fireball = "#particlesource" createVehicle _strikePos;
+                    _fireball setParticleCircle [0, [0,0,0]];
+                    _fireball setParticleRandom [0.1, [1,1,0], [0,0,0], 0, 0, [0,0,0,0], 0, 0];
+                    _fireball setParticleParams [
+                        ["\A3\Data_F\ParticleEffects\Universal\Universal.p3d", 16, 12, 9, 0],
+                        "", "Billboard", 1, 0.3, [0,0,0], [0,0,0], 0, 1.2, 1, 0,
+                        [1, 1.5, 2],
+                        [[1,0.6,0,1], [1,0.5,0,0.7], [0.8,0.3,0,0]],
+                        [0.5], 0.01, 0.01, "", "", ""
+                    ];
+                    _fireball setDropInterval 0.01;
+                    
+                    // =========================================================
+                    // ДЫМ (небольшой)
+                    // =========================================================
+                    private _smoke = "#particlesource" createVehicle _strikePos;
+                    _smoke setParticleCircle [0, [0,0,0]];
+                    _smoke setParticleRandom [0.3, [1.5,1.5,0.5], [0,0,0], 0, 0, [0,0,0,0], 0, 0];
+                    _smoke setParticleParams [
+                        ["\A3\Data_F\ParticleEffects\Universal\Universal.p3d", 16, 3, 1, 0],
+                        "", "Billboard", 1, 1.5, [0,0,0], [0,0,0.5], 0, 1, 1, 0,
+                        [2, 3, 4],
+                        [[0.3,0.3,0.3,0.5], [0.3,0.3,0.3,0.3], [0.2,0.2,0.2,0]],
+                        [0.5], 0.01, 0.01, "", "", ""
+                    ];
+                    _smoke setDropInterval 0.02;
+                    
+                    // =========================================================
+                    // ЗВУК ВЗРЫВА
+                    // =========================================================
+                    {
+                        if (alive _x && _x distance _strikePos < 600) then {
+                            playSound3D ["A3\Sounds_F\weapons\Explosion\explosion_01.wss", _x, false, getPosASL _x, 1.2, 1, 400];
+                        };
+                    } forEach (allPlayers select {alive _x});
+                    
+                    // =========================================================
+                    // ОСКОЛКИ (25 метров, 30 осколков)
+                    // =========================================================
+                    private _shrapnelRadius = 25;
+                    private _shrapnelCount = 30;
+                    
+                    for "_sh" from 1 to _shrapnelCount do {
+                        private _angle = random 360;
+                        private _distance = 3 + random _shrapnelRadius;
+                        private _shrapnelPos = _strikePos getPos [_distance, _angle];
+                        _shrapnelPos set [2, 0.3];
+                        
+                        // Микро-взрывы для визуализации осколков
+                        private _chip = "G_40mm_HE" createVehicle _shrapnelPos;
+                        sleep 0.005;
+                    };
+                    
+                    // =========================================================
+                    // УДАРНАЯ ВОЛНА (20 метров)
+                    // =========================================================
+                    private _waveRadius = 20;
+                    private _wavePower = 300;
+                    
+                    {
+                        if (alive _x && _x distance _strikePos < _waveRadius) then {
+                            private _dist = _x distance _strikePos;
+                            private _waveFactor = 1 - (_dist / _waveRadius);
+                            
+                            // Урон от ударной волны
+                            private _blastDamage = 0.4 + random 0.3;
+                            _blastDamage = _blastDamage * _waveFactor;
+                            _x setDamage ((damage _x) + _blastDamage);
+                            
+                            // ФИЗИЧЕСКИЙ ИМПУЛЬС (отбрасывание)
+                            if (_x isKindOf "Man") then {
+                                private _dir = (getPos _x) vectorFromTo _strikePos;
+                                private _force = _dir vectorMultiply (_wavePower * _waveFactor);
+                                _x setVelocity _force;
+                            };
+                            
+                            // Для техники - отбрасывание
+                            if (_x isKindOf "LandVehicle") then {
+                                private _dir = (getPos _x) vectorFromTo _strikePos;
+                                private _force = _dir vectorMultiply ((_wavePower * 0.3) * _waveFactor);
+                                _x setVelocity _force;
+                            };
+                        };
+                    } forEach (allUnits + vehicles);
+                    
+                    // =========================================================
+                    // ПРЯМОЙ УРОН (ближний радиус)
+                    // =========================================================
+                    {
+                        if (alive _x && _x distance _strikePos < 10) then {
+                            private _dist = _x distance _strikePos;
+                            private _damageFactor = 1 - (_dist / 10);
+                            private _directDamage = 0.5 + random 0.5;
+                            _directDamage = _directDamage * _damageFactor;
+                            _x setDamage ((damage _x) + _directDamage);
+                        };
+                    } forEach (allUnits select {_x distance _strikePos < 10});
+                    
+                    // Кратер
+                    private _crater = "CraterLong" createVehicle _strikePos;
+                    
+                    // Очистка эффектов
+                    [_flash] spawn { sleep 0.5; if (!isNil "_this" && !isNull (_this select 0)) then { deleteVehicle (_this select 0); }; };
+                    [_fireball] spawn { sleep 0.8; if (!isNil "_this" && !isNull (_this select 0)) then { deleteVehicle (_this select 0); }; };
+                    [_smoke] spawn { sleep 3; if (!isNil "_this" && !isNull (_this select 0)) then { deleteVehicle (_this select 0); }; };
+                    [_crater] spawn { sleep 120; if (!isNil "_this" && !isNull (_this select 0)) then { deleteVehicle (_this select 0); }; };
+                    
+                    sleep (0.5 + random 0.8);
+                };
+                
+                [format ["✅ Миномётный обстрел города %1 завершён! (%2 мин)", _idx+1, _shells]] remoteExec ["hint", 0];
+                
+                // Новый таймер: 35-70 секунд
+                PROG_MortarTimer = time + (35 + random 35);
+                diag_log format ["[PROG] Следующий миномётный обстрел через %1 сек", PROG_MortarTimer - time];
+            };  
+        }; 
+    };  
+ 
+    // =========================================================   
+    // 11. ПЕРИОДИЧЕСКАЯ ПРОВЕРКА НАПАРНИКОВ 
+    // =========================================================   
+    if (isServer) then { 
+        [] spawn { 
+            while {true} do { 
+                sleep 60; 
+                if (!isNil "PROG_PlayerGroup" && {!isNull (leader PROG_PlayerGroup)} && {alive (leader PROG_PlayerGroup)}) then { 
+                    private _playerPos = getPos (leader PROG_PlayerGroup); 
+                    private _groupUnits = units group player; 
+                    private _eastUnits = { alive _x && side _x == east && !isPlayer _x } count _groupUnits; 
+                     
+                    if (_eastUnits < 2) then { 
+                        for "_i" from 1 to 3 do {   
+                            private _offset = [random 5 - 2.5, random 5 - 2.5, 0]; 
+                            private _spawnPos = _playerPos vectorAdd _offset; 
+                            private _unit = (group player) createUnit ["O_Soldier_F", _spawnPos, [], 3, "CAN_COLLIDE"]; 
+                            if (!isNull _unit) then { 
+                                [_unit, PROG_CurrentTier] call PROG_fnc_GearForTier; 
+                                _unit setBehaviour "AWARE"; 
+                                _unit setCombatMode "RED"; 
+                            }; 
+                            sleep 0.5; 
+                        }; 
+                    }; 
+                }; 
+            }; 
+        }; 
+    }; 
+ 
+    // =========================================================   
+    // 12. СИНХРОНИЗАЦИЯ ДЛЯ ПОДКЛЮЧАЮЩИХСЯ 
+    // =========================================================   
+    if (!isServer) then {   
+        waitUntil {sleep 1; !isNil "PROG_CurrentTier"};   
+        [PROG_CurrentTier] call PROG_fnc_UpdateGear;   
+        sleep 1; 
+        [player] call PROG_fnc_AddActions; 
+    };   
+ 
+    diag_log "========================================="; 
+    diag_log "PROG: СКРИПТ ПОЛНОСТЬЮ ЗАГРУЖЕН"; 
+    diag_log "========================================="; 
+};
